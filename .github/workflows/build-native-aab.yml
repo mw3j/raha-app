@@ -36,4 +36,121 @@ jobs:
       - name: Decode binary assets (base64 snapshot transport)
         run: |
           cd native
-          find . -name '*.b64'
+          find . -name '*.b64' | while read -r f; do
+            base64 --decode "$f" > "${f%.b64}"
+            rm "$f"
+          done
+          ls -la app/src/main/res/font/ gradle/wrapper/
+
+      # v4 fix: the original keystore is a JKS store (the hybrid build.gradle
+      # forces storeType "JKS"). v1-v3 decoded it to a *.p12 filename and the
+      # native build.gradle.kts sets no storeType, so AGP inferred PKCS12 and
+      # loading a JKS file as PKCS12 fails with exactly:
+      #   "keystore password was incorrect"
+      # This step detects the real format (magic bytes) and finds, by name
+      # only, which (source secret x store type x store password) combination
+      # actually opens the store. Secret VALUES are never printed.
+      - name: Decode keystore, detect format, find working combination
+        working-directory: native
+        env:
+          KS_ANDROID: ${{ secrets.ANDROID_KEYSTORE }}
+          KS_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          PASS_STORE: ${{ secrets.KEYSTORE_PASSWORD }}
+          PASS_KEY: ${{ secrets.KEY_PASSWORD }}
+          SECRET_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -uo pipefail
+          umask 077
+
+          # Decode every candidate keystore secret that exists in this repo.
+          rm -f /tmp/ks-a.bin /tmp/ks-b.bin
+          if [ -n "${KS_ANDROID:-}" ]; then
+            printf '%s' "$KS_ANDROID" | base64 --decode > /tmp/ks-a.bin || true
+          fi
+          if [ -n "${KS_BASE64:-}" ]; then
+            printf '%s' "$KS_BASE64" | base64 --decode > /tmp/ks-b.bin || true
+          fi
+
+          FOUND=""
+          for SRC in a b; do
+            F="/tmp/ks-$SRC.bin"
+            [ -s "$F" ] || continue
+            MAGIC=$(od -An -tx1 -N4 "$F" | tr -d ' \n')
+            echo "Candidate $SRC: size=$(stat -c%s "$F") first4bytes=$MAGIC (feedfeed=JKS, 3082xxxx=PKCS12)"
+            for TYPE in JKS PKCS12; do
+              for PASSNAME in PASS_STORE PASS_KEY; do
+                PASSVAL="${!PASSNAME:-}"
+                [ -n "$PASSVAL" ] || continue
+                if keytool -list -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" >/dev/null 2>&1; then
+                  echo "OPEN OK: source=$SRC type=$TYPE storePasswordSecret=$PASSNAME"
+                  FOUND="$SRC|$TYPE|$PASSNAME"
+                  break 3
+                else
+                  echo "open failed: source=$SRC type=$TYPE storePasswordSecret=$PASSNAME"
+                fi
+              done
+            done
+          done
+
+          if [ -z "$FOUND" ]; then
+            echo "::error::No (keystore secret x type x store password) combination opens the store. See the matrix above: it lists exactly which combinations were tried (names only)."
+            exit 1
+          fi
+
+          SRC="${FOUND%%|*}"; REST="${FOUND#*|}"; TYPE="${REST%%|*}"; PASSNAME="${REST##*|}"
+          STOREPASS="${!PASSNAME}"
+          EXT="jks"; [ "$TYPE" = "PKCS12" ] && EXT="p12"
+          cp "/tmp/ks-$SRC.bin" "/tmp/raha-release.$EXT"
+          echo "Selected store file: /tmp/raha-release.$EXT (type $TYPE)"
+
+          # Write keystore.properties with the combination that actually opened.
+          {
+            echo "storeFile=/tmp/raha-release.$EXT"
+            echo "storePassword=$STOREPASS"
+            echo "keyAlias=$SECRET_ALIAS"
+            echo "keyPassword=$PASS_KEY"
+          } > keystore.properties
+          echo "keystore.properties written (values not shown)."
+
+          # Pin the store type explicitly in the native build script so AGP
+          # never infers it from the file extension again.
+          if ! grep -q 'storeType' app/build.gradle.kts; then
+            sed -i "s|storeFile = rootProject.file(keystoreProps.getProperty(\"storeFile\"))|&\n                storeType = \"$TYPE\"|" app/build.gradle.kts
+          fi
+          grep -n 'storeType' app/build.gradle.kts
+
+      - name: Build native release AAB
+        working-directory: native
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:bundleRelease --no-daemon --console=plain
+
+      - name: Verify signing certificate fingerprint
+        working-directory: native
+        run: |
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          test -s "$AAB"
+          keytool -printcert -jarfile "$AAB" > /tmp/fingerprint.txt
+          cat /tmp/fingerprint.txt
+          sha256sum "$AAB" | tee /tmp/aab-sha256.txt
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raha-native-release-aab
+          path: native/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 30
+
+      - name: Publish AAB to output branch
+        run: |
+          mkdir -p /tmp/aab-out
+          cp native/app/build/outputs/bundle/release/app-release.aab /tmp/aab-out/raha-1.1.0-native-play-originalkey.aab
+          cp /tmp/fingerprint.txt /tmp/aab-out/fingerprint.txt
+          cp /tmp/aab-sha256.txt /tmp/aab-out/aab-sha256.txt
+          cd /tmp/aab-out
+          git init -b native-aab-output
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Native release AAB signed with original upload key"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" native-aab-output
