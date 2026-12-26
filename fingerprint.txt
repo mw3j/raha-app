@@ -1,0 +1,25 @@
+Signer #1:
+
+Certificate #1:
+Owner: CN=RAHA Upload, OU=Unknown, O=RAHA, L=SY, ST=SY, C=SY
+Issuer: CN=RAHA Upload, OU=Unknown, O=RAHA, L=SY, ST=SY, C=SY
+Serial number: 7276635c5aaae12
+Valid from: Sat Nov 07 17:17:56 UTC 2026 until: Wed Mar 25 17:17:56 UTC 2054
+Certificate fingerprints:
+	 SHA1: 70:5D:CF:0E:BF:EB:8D:06:D1:A1:A0:0A:1B:61:F4:B6:9C:3F:6B:20
+	 SHA256: 1E:FF:E9:FB:53:1C:82:9D:11:9C:35:32:EC:29:8A:76:91:6B:C8:A1:A2:25:D0:77:4B:FC:38:96:4E:04:E7:0A
+Signature algorithm name: SHA384withRSA
+Subject Public Key Algorithm: 2048-bit RSA key
+Version: 3
+
+Extensions: 
+
+#1: ObjectId: 2.5.29.14 Criticality=false
+SubjectKeyIdentifier [
+KeyIdentifier [
+0000: 21 2B 3E C1 BA C4 C8 38   2F 71 FA A5 A3 01 98 DB  !+>....8/q......
+0010: 6F A4 E6 52                                        o..R
+]
+]
+
+
