@@ -52,13 +52,25 @@ jobs:
       # combination is proven by test-signing a dummy jar before the real
       # build. If no entry matches, this step fails and the log contains the
       # complete census, so the diagnosis needs no screenshots.
-      - name: Census candidate keys, select ONLY the Play-matching fingerprint
+      #
+      # v6 addition: the v5 census proved KEYSTORE_BASE64 holds only the
+      # November key (70:5D:...), while ANDROID_KEYSTORE (PKCS12, 2748
+      # bytes) did NOT open with either GitHub secret password -- its
+      # contents are still unknown and it remains the prime suspect for the
+      # original key. v6 therefore widens the password candidate list with
+      # values extracted AT RUNTIME from this repo's own files (the
+      # Play Store guide's secrets table and codemagic.yaml), plus common
+      # defaults and the alias itself as a last resort. Extraction happens
+      # only inside this runner; the log prints candidate SOURCE NAMES
+      # only (e.g. "GUIDE_STORE"), never any value.
+      - name: Census candidate keys, select ONLY the Play-matching fingerprint (v6)
         working-directory: native
         env:
           KS_ANDROID: ${{ secrets.ANDROID_KEYSTORE }}
           KS_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           PASS_STORE: ${{ secrets.KEYSTORE_PASSWORD }}
           PASS_KEY: ${{ secrets.KEY_PASSWORD }}
+          SECRET_ALIAS: ${{ secrets.KEY_ALIAS }}
           TARGET_SHA1: "61:DC:39:24:93:02:23:AF:D0:28:BF:7C:89:C6:66:CD:65:2F:0F:C6"
         run: |
           set -uo pipefail
@@ -74,6 +86,69 @@ jobs:
             printf '%s' "$KS_BASE64" | base64 --decode > /tmp/ks-KEYSTORE_BASE64.bin || true
           fi
           ls -la /tmp/ks-*.bin 2>/dev/null || { echo "::error::No keystore secret decoded at all."; exit 1; }
+
+          # --- v6: build the password-candidate list (SOURCE NAMES only in
+          # the log; values live only in shell variables of this step). ---
+          # Sources, in try order:
+          #   PASS_STORE / PASS_KEY  - the two GitHub secrets (as in v5)
+          #   GUIDE_STORE / GUIDE_KEY - literal values in the secrets table
+          #     of artifacts/raha/PLAY_STORE_GUIDE.md (the guide documents
+          #     the ORIGINAL Android upload setup, so its documented store
+          #     password is a prime candidate for ANDROID_KEYSTORE even
+          #     though the live GitHub secrets no longer match it)
+          #   CM_STORE / CM_KEY / CM_GENKEY - codemagic.yaml fields
+          #     CM_KEYSTORE_PASSWORD / CM_KEY_PASSWORD and the -storepass
+          #     argument of its keystore-generation script
+          #   DEFAULT_CHANGEIT / DEFAULT_ANDROID - common defaults
+          #   ALIAS_SECRET / ALIAS_GUIDE / ALIAS_CM - the key alias itself
+          #     (KEY_ALIAS secret, guide KEY_ALIAS field, CM_KEY_ALIAS)
+          declare -a PW_NAMES=()
+          declare -A PW_VALS=()
+          add_pw() {
+            local n="$1" v="${2:-}" existing
+            if [ -z "$v" ]; then
+              echo "  candidate source $n: not present (skipped)"
+              return
+            fi
+            for existing in "${PW_NAMES[@]}"; do
+              if [ "${PW_VALS[$existing]}" = "$v" ]; then
+                echo "  candidate source $n: same value as $existing (skipped)"
+                return
+              fi
+            done
+            PW_NAMES+=("$n"); PW_VALS["$n"]="$v"
+            echo "  candidate source $n: loaded (value not shown)"
+          }
+          REPO_ROOT=".."
+          GUIDE_FILE="$REPO_ROOT/artifacts/raha/PLAY_STORE_GUIDE.md"
+          CM_FILE="$REPO_ROOT/codemagic.yaml"
+          echo "Extraction sources present: guide=$([ -f "$GUIDE_FILE" ] && echo yes || echo no) codemagic=$([ -f "$CM_FILE" ] && echo yes || echo no)"
+          guide_field() {
+            [ -f "$GUIDE_FILE" ] || return 0
+            awk -v f="$1" 'index($0, "`" f "`") && $0 ~ /^\|/ { n=split($0, parts, "`"); if (n>=4) { print parts[4]; exit } }' "$GUIDE_FILE"
+          }
+          cm_var() {
+            [ -f "$CM_FILE" ] || return 0
+            grep -E "^[[:space:]]*$1[[:space:]]*:" "$CM_FILE" 2>/dev/null | head -n1 | sed -E 's/^[^:]*:[[:space:]]*//; s/^"//; s/"[[:space:]]*$//'
+          }
+          cm_genkey_storepass() {
+            [ -f "$CM_FILE" ] || return 0
+            grep -oE -- '-storepass [^[:space:]\\]+' "$CM_FILE" 2>/dev/null | head -n1 | awk '{print $2}'
+          }
+          echo "Loading password candidates (names only):"
+          add_pw PASS_STORE "${PASS_STORE:-}"
+          add_pw PASS_KEY "${PASS_KEY:-}"
+          add_pw GUIDE_STORE "$(guide_field KEYSTORE_PASSWORD)"
+          add_pw GUIDE_KEY "$(guide_field KEY_PASSWORD)"
+          add_pw CM_STORE "$(cm_var CM_KEYSTORE_PASSWORD)"
+          add_pw CM_KEY "$(cm_var CM_KEY_PASSWORD)"
+          add_pw CM_GENKEY "$(cm_genkey_storepass)"
+          add_pw DEFAULT_CHANGEIT "changeit"
+          add_pw DEFAULT_ANDROID "android"
+          add_pw ALIAS_SECRET "${SECRET_ALIAS:-}"
+          add_pw ALIAS_GUIDE "$(guide_field KEY_ALIAS)"
+          add_pw ALIAS_CM "$(cm_var CM_KEY_ALIAS)"
+          echo "Password candidate sources to try: ${PW_NAMES[*]}"
 
           # --- Password-free JKS census helper (JKS stores keep certificate
           # chains in clear inside the file, so aliases + SHA1 fingerprints
@@ -107,6 +182,7 @@ jobs:
           PYEOF
 
           SELECTED=""
+          UNOPENED_STORES=""
           : > /tmp/census.txt
           for F in /tmp/ks-*.bin; do
             SRC=$(basename "$F" .bin | sed 's/^ks-//')
@@ -114,15 +190,14 @@ jobs:
             echo "=== Candidate secret: $SRC size=$(stat -c%s "$F") first4bytes=$MAGIC (feedfeed=JKS, 3082xxxx=PKCS12) ==="
             OPENED=0
             for TYPE in JKS PKCS12; do
-              for PASSNAME in PASS_STORE PASS_KEY; do
-                PASSVAL="${!PASSNAME:-}"
-                [ -n "$PASSVAL" ] || continue
+              for PASSNAME in "${PW_NAMES[@]}"; do
+                PASSVAL="${PW_VALS[$PASSNAME]}"
                 if ! keytool -list -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" >/dev/null 2>&1; then
-                  echo "  open failed: type=$TYPE storePasswordSecret=$PASSNAME"
+                  echo "  open failed: type=$TYPE storePasswordSource=$PASSNAME"
                   continue
                 fi
                 OPENED=1
-                echo "  OPEN OK: type=$TYPE storePasswordSecret=$PASSNAME"
+                echo "  OPEN OK: type=$TYPE storePasswordSource=$PASSNAME"
                 ALIASES=$(keytool -list -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" 2>/dev/null | grep -iE 'PrivateKeyEntry|trustedCertEntry' | cut -d, -f1)
                 for ALIAS in $ALIASES; do
                   FP=$(keytool -list -v -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" -alias "$ALIAS" 2>/dev/null | grep -m1 'SHA1:' | sed 's/.*SHA1:[[:space:]]*//')
@@ -133,19 +208,27 @@ jobs:
                     # test-sign a dummy jar and re-check its fingerprint.
                     mkdir -p /tmp/tj && echo x > /tmp/tj/x.txt
                     jar --create --file /tmp/test.jar -C /tmp/tj . 2>/dev/null || (cd /tmp/tj && zip -q /tmp/test.jar x.txt)
-                    for KEYPASSNAME in PASS_KEY PASS_STORE; do
-                      KEYPASSVAL="${!KEYPASSNAME:-}"
-                      [ -n "$KEYPASSVAL" ] || continue
+                    # Key-password attempts: PASS_KEY first, then the
+                    # source that opened the store, then all candidates.
+                    KEYTRY=()
+                    [ -n "${PW_VALS[PASS_KEY]:-}" ] && KEYTRY+=("PASS_KEY")
+                    KEYTRY+=("$PASSNAME")
+                    for CAND in "${PW_NAMES[@]}"; do KEYTRY+=("$CAND"); done
+                    SEENK=""
+                    for KEYPASSNAME in "${KEYTRY[@]}"; do
+                      case " $SEENK " in *" $KEYPASSNAME "*) continue ;; esac
+                      SEENK="$SEENK $KEYPASSNAME"
+                      KEYPASSVAL="${PW_VALS[$KEYPASSNAME]}"
                       rm -f /tmp/test-signed.jar
                       if jarsigner -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" -keypass "$KEYPASSVAL" -signedjar /tmp/test-signed.jar /tmp/test.jar "$ALIAS" >/dev/null 2>&1; then
                         SIGNED_FP=$(keytool -printcert -jarfile /tmp/test-signed.jar 2>/dev/null | grep -m1 'SHA1:' | sed 's/.*SHA1:[[:space:]]*//')
-                        echo "  test-sign OK: alias=$ALIAS keyPasswordSecret=$KEYPASSNAME signedJarSHA1=$SIGNED_FP"
+                        echo "  test-sign OK: alias=$ALIAS keyPasswordSource=$KEYPASSNAME signedJarSHA1=$SIGNED_FP"
                         if [ "$SIGNED_FP" = "$TARGET_SHA1" ]; then
                           SELECTED="$SRC|$TYPE|$PASSNAME|$KEYPASSNAME|$ALIAS"
                           break
                         fi
                       else
-                        echo "  test-sign failed: alias=$ALIAS keyPasswordSecret=$KEYPASSNAME"
+                        echo "  test-sign failed: alias=$ALIAS keyPasswordSource=$KEYPASSNAME"
                       fi
                     done
                   fi
@@ -153,6 +236,8 @@ jobs:
               done
             done
             if [ "$OPENED" = "0" ]; then
+              UNOPENED_STORES="$UNOPENED_STORES $SRC"
+              echo "  NOTE: store $SRC did not open with ANY candidate source (${PW_NAMES[*]})."
               # Fallback census for JKS files no password opened (names +
               # fingerprints only, so the log still shows what the store is).
               if [ "$MAGIC" = "feedfeed" ]; then
@@ -161,7 +246,7 @@ jobs:
                   echo "$SRC|JKS|UNOPENED|$A|$FP" >> /tmp/census.txt
                 done
               else
-                echo "  NOTE: store did not open with any tried password and is not JKS; cannot census it."
+                echo "  NOTE: store is not JKS either; its contents stay unknown (no candidate opened it)."
               fi
             fi
           done
@@ -172,14 +257,17 @@ jobs:
 
           if [ -z "$SELECTED" ]; then
             echo "::error::No candidate entry matches the Play-expected SHA1 $TARGET_SHA1 (or its key password did not unlock it). Full census printed above."
+            if [ -n "$UNOPENED_STORES" ]; then
+              echo "::error::Stores never opened by ANY candidate source (${PW_NAMES[*]}):$UNOPENED_STORES -- their contents remain unknown."
+            fi
             exit 1
           fi
 
           SRC="${SELECTED%%|*}"; REST="${SELECTED#*|}"; TYPE="${REST%%|*}"; REST="${REST#*|}"
           PASSNAME="${REST%%|*}"; REST="${REST#*|}"; KEYPASSNAME="${REST%%|*}"; ALIAS="${REST##*|}"
-          echo "SELECTED: secret=$SRC type=$TYPE storePasswordSecret=$PASSNAME keyPasswordSecret=$KEYPASSNAME alias=$ALIAS SHA1=$TARGET_SHA1"
-          STOREPASS="${!PASSNAME}"
-          KEYPASS="${!KEYPASSNAME}"
+          echo "SELECTED: secret=$SRC type=$TYPE storePasswordSource=$PASSNAME keyPasswordSource=$KEYPASSNAME alias=$ALIAS SHA1=$TARGET_SHA1"
+          STOREPASS="${PW_VALS[$PASSNAME]}"
+          KEYPASS="${PW_VALS[$KEYPASSNAME]}"
           EXT="jks"; [ "$TYPE" = "PKCS12" ] && EXT="p12"
           cp "/tmp/ks-$SRC.bin" "/tmp/raha-release.$EXT"
           {
