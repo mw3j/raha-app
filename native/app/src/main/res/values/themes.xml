@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Raha" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/raha_bg_dark</item>
+        <item name="android:statusBarColor">@color/raha_primary</item>
+        <item name="android:navigationBarColor">@color/raha_primary</item>
+    </style>
+</resources>
