@@ -60,7 +60,9 @@ jobs:
 
       - name: Build native release AAB
         working-directory: native
-        run: ./gradlew :app:bundleRelease --no-daemon --console=plain
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:bundleRelease --no-daemon --console=plain
 
       - name: Verify signing certificate fingerprint
         working-directory: native
