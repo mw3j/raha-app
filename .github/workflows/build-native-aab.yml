@@ -42,78 +42,153 @@ jobs:
           done
           ls -la app/src/main/res/font/ gradle/wrapper/
 
-      # v4 fix: the original keystore is a JKS store (the hybrid build.gradle
-      # forces storeType "JKS"). v1-v3 decoded it to a *.p12 filename and the
-      # native build.gradle.kts sets no storeType, so AGP inferred PKCS12 and
-      # loading a JKS file as PKCS12 fails with exactly:
-      #   "keystore password was incorrect"
-      # This step detects the real format (magic bytes) and finds, by name
-      # only, which (source secret x store type x store password) combination
-      # actually opens the store. Secret VALUES are never printed.
-      - name: Decode keystore, detect format, find working combination
+      # v5 fix: v4 stopped at the FIRST keystore that merely OPENED, which was
+      # a different key (CN=RAHA Upload, SHA1 70:5D:...) than the one Play
+      # expects. v5 instead takes a full census: it decodes EVERY candidate
+      # keystore secret, lists EVERY entry (alias) with its certificate SHA1
+      # fingerprint (aliases + fingerprints only -- secret VALUES and
+      # passwords are never printed), and then selects EXCLUSIVELY the entry
+      # whose SHA1 equals the Play-expected fingerprint below. The selected
+      # combination is proven by test-signing a dummy jar before the real
+      # build. If no entry matches, this step fails and the log contains the
+      # complete census, so the diagnosis needs no screenshots.
+      - name: Census candidate keys, select ONLY the Play-matching fingerprint
         working-directory: native
         env:
           KS_ANDROID: ${{ secrets.ANDROID_KEYSTORE }}
           KS_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           PASS_STORE: ${{ secrets.KEYSTORE_PASSWORD }}
           PASS_KEY: ${{ secrets.KEY_PASSWORD }}
-          SECRET_ALIAS: ${{ secrets.KEY_ALIAS }}
+          TARGET_SHA1: "61:DC:39:24:93:02:23:AF:D0:28:BF:7C:89:C6:66:CD:65:2F:0F:C6"
         run: |
           set -uo pipefail
           umask 077
+          echo "Target (Play-expected) SHA1: $TARGET_SHA1"
 
-          # Decode every candidate keystore secret that exists in this repo.
-          rm -f /tmp/ks-a.bin /tmp/ks-b.bin
+          # --- Decode every candidate keystore secret present in this repo ---
+          rm -f /tmp/ks-*.bin
           if [ -n "${KS_ANDROID:-}" ]; then
-            printf '%s' "$KS_ANDROID" | base64 --decode > /tmp/ks-a.bin || true
+            printf '%s' "$KS_ANDROID" | base64 --decode > /tmp/ks-ANDROID_KEYSTORE.bin || true
           fi
           if [ -n "${KS_BASE64:-}" ]; then
-            printf '%s' "$KS_BASE64" | base64 --decode > /tmp/ks-b.bin || true
+            printf '%s' "$KS_BASE64" | base64 --decode > /tmp/ks-KEYSTORE_BASE64.bin || true
           fi
+          ls -la /tmp/ks-*.bin 2>/dev/null || { echo "::error::No keystore secret decoded at all."; exit 1; }
 
-          FOUND=""
-          for SRC in a b; do
-            F="/tmp/ks-$SRC.bin"
-            [ -s "$F" ] || continue
+          # --- Password-free JKS census helper (JKS stores keep certificate
+          # chains in clear inside the file, so aliases + SHA1 fingerprints
+          # can be listed without any password; used only as a fallback
+          # census if no password combination opens a JKS store). ---
+          cat > /tmp/jks_census.py <<'PYEOF'
+          import struct, hashlib, sys
+          buf = open(sys.argv[1], 'rb').read()
+          if buf[:4] != b'\xfe\xed\xfe\xed':
+              sys.exit(0)
+          pos = [12]
+          def u32():
+              v = struct.unpack('>I', buf[pos[0]:pos[0]+4])[0]; pos[0] += 4; return v
+          def utf():
+              ln = struct.unpack('>H', buf[pos[0]:pos[0]+2])[0]; pos[0] += 2
+              s = buf[pos[0]:pos[0]+ln].decode('utf-8', 'replace'); pos[0] += ln; return s
+          def emit(alias, der):
+              h = hashlib.sha1(der).hexdigest().upper()
+              print(alias + '|' + ':'.join(h[i:i+2] for i in range(0, len(h), 2)))
+          count = struct.unpack('>I', buf[8:12])[0]
+          for _ in range(count):
+              tag = u32(); alias = utf(); pos[0] += 8
+              if tag == 1:
+                  klen = u32(); pos[0] += klen; n = u32()
+                  for i in range(n):
+                      utf(); clen = u32(); der = buf[pos[0]:pos[0]+clen]; pos[0] += clen
+                      if i == 0: emit(alias, der)
+              elif tag == 2:
+                  utf(); clen = u32(); der = buf[pos[0]:pos[0]+clen]; pos[0] += clen
+                  emit(alias, der)
+          PYEOF
+
+          SELECTED=""
+          : > /tmp/census.txt
+          for F in /tmp/ks-*.bin; do
+            SRC=$(basename "$F" .bin | sed 's/^ks-//')
             MAGIC=$(od -An -tx1 -N4 "$F" | tr -d ' \n')
-            echo "Candidate $SRC: size=$(stat -c%s "$F") first4bytes=$MAGIC (feedfeed=JKS, 3082xxxx=PKCS12)"
+            echo "=== Candidate secret: $SRC size=$(stat -c%s "$F") first4bytes=$MAGIC (feedfeed=JKS, 3082xxxx=PKCS12) ==="
+            OPENED=0
             for TYPE in JKS PKCS12; do
               for PASSNAME in PASS_STORE PASS_KEY; do
                 PASSVAL="${!PASSNAME:-}"
                 [ -n "$PASSVAL" ] || continue
-                if keytool -list -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" >/dev/null 2>&1; then
-                  echo "OPEN OK: source=$SRC type=$TYPE storePasswordSecret=$PASSNAME"
-                  FOUND="$SRC|$TYPE|$PASSNAME"
-                  break 3
-                else
-                  echo "open failed: source=$SRC type=$TYPE storePasswordSecret=$PASSNAME"
+                if ! keytool -list -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" >/dev/null 2>&1; then
+                  echo "  open failed: type=$TYPE storePasswordSecret=$PASSNAME"
+                  continue
                 fi
+                OPENED=1
+                echo "  OPEN OK: type=$TYPE storePasswordSecret=$PASSNAME"
+                ALIASES=$(keytool -list -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" 2>/dev/null | grep -iE 'PrivateKeyEntry|trustedCertEntry' | cut -d, -f1)
+                for ALIAS in $ALIASES; do
+                  FP=$(keytool -list -v -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" -alias "$ALIAS" 2>/dev/null | grep -m1 'SHA1:' | sed 's/.*SHA1:[[:space:]]*//')
+                  echo "  entry: secret=$SRC type=$TYPE alias=$ALIAS SHA1=$FP"
+                  echo "$SRC|$TYPE|$PASSNAME|$ALIAS|$FP" >> /tmp/census.txt
+                  if [ "$FP" = "$TARGET_SHA1" ] && [ -z "$SELECTED" ]; then
+                    # Prove a key password actually unlocks this private key:
+                    # test-sign a dummy jar and re-check its fingerprint.
+                    mkdir -p /tmp/tj && echo x > /tmp/tj/x.txt
+                    jar --create --file /tmp/test.jar -C /tmp/tj . 2>/dev/null || (cd /tmp/tj && zip -q /tmp/test.jar x.txt)
+                    for KEYPASSNAME in PASS_KEY PASS_STORE; do
+                      KEYPASSVAL="${!KEYPASSNAME:-}"
+                      [ -n "$KEYPASSVAL" ] || continue
+                      rm -f /tmp/test-signed.jar
+                      if jarsigner -keystore "$F" -storetype "$TYPE" -storepass "$PASSVAL" -keypass "$KEYPASSVAL" -signedjar /tmp/test-signed.jar /tmp/test.jar "$ALIAS" >/dev/null 2>&1; then
+                        SIGNED_FP=$(keytool -printcert -jarfile /tmp/test-signed.jar 2>/dev/null | grep -m1 'SHA1:' | sed 's/.*SHA1:[[:space:]]*//')
+                        echo "  test-sign OK: alias=$ALIAS keyPasswordSecret=$KEYPASSNAME signedJarSHA1=$SIGNED_FP"
+                        if [ "$SIGNED_FP" = "$TARGET_SHA1" ]; then
+                          SELECTED="$SRC|$TYPE|$PASSNAME|$KEYPASSNAME|$ALIAS"
+                          break
+                        fi
+                      else
+                        echo "  test-sign failed: alias=$ALIAS keyPasswordSecret=$KEYPASSNAME"
+                      fi
+                    done
+                  fi
+                done
               done
             done
+            if [ "$OPENED" = "0" ]; then
+              # Fallback census for JKS files no password opened (names +
+              # fingerprints only, so the log still shows what the store is).
+              if [ "$MAGIC" = "feedfeed" ]; then
+                python3 /tmp/jks_census.py "$F" | while IFS='|' read -r A FP; do
+                  echo "  entry (password-free census): secret=$SRC type=JKS alias=$A SHA1=$FP"
+                  echo "$SRC|JKS|UNOPENED|$A|$FP" >> /tmp/census.txt
+                done
+              else
+                echo "  NOTE: store did not open with any tried password and is not JKS; cannot census it."
+              fi
+            fi
           done
 
-          if [ -z "$FOUND" ]; then
-            echo "::error::No (keystore secret x type x store password) combination opens the store. See the matrix above: it lists exactly which combinations were tried (names only)."
+          echo "================ FULL CANDIDATE CENSUS ================"
+          cat /tmp/census.txt
+          echo "======================================================="
+
+          if [ -z "$SELECTED" ]; then
+            echo "::error::No candidate entry matches the Play-expected SHA1 $TARGET_SHA1 (or its key password did not unlock it). Full census printed above."
             exit 1
           fi
 
-          SRC="${FOUND%%|*}"; REST="${FOUND#*|}"; TYPE="${REST%%|*}"; PASSNAME="${REST##*|}"
+          SRC="${SELECTED%%|*}"; REST="${SELECTED#*|}"; TYPE="${REST%%|*}"; REST="${REST#*|}"
+          PASSNAME="${REST%%|*}"; REST="${REST#*|}"; KEYPASSNAME="${REST%%|*}"; ALIAS="${REST##*|}"
+          echo "SELECTED: secret=$SRC type=$TYPE storePasswordSecret=$PASSNAME keyPasswordSecret=$KEYPASSNAME alias=$ALIAS SHA1=$TARGET_SHA1"
           STOREPASS="${!PASSNAME}"
+          KEYPASS="${!KEYPASSNAME}"
           EXT="jks"; [ "$TYPE" = "PKCS12" ] && EXT="p12"
           cp "/tmp/ks-$SRC.bin" "/tmp/raha-release.$EXT"
-          echo "Selected store file: /tmp/raha-release.$EXT (type $TYPE)"
-
-          # Write keystore.properties with the combination that actually opened.
           {
             echo "storeFile=/tmp/raha-release.$EXT"
             echo "storePassword=$STOREPASS"
-            echo "keyAlias=$SECRET_ALIAS"
-            echo "keyPassword=$PASS_KEY"
+            echo "keyAlias=$ALIAS"
+            echo "keyPassword=$KEYPASS"
           } > keystore.properties
-          echo "keystore.properties written (values not shown)."
-
-          # Pin the store type explicitly in the native build script so AGP
-          # never infers it from the file extension again.
+          echo "keystore.properties written for the matched key only (values not shown)."
           if ! grep -q 'storeType' app/build.gradle.kts; then
             sed -i "s|storeFile = rootProject.file(keystoreProps.getProperty(\"storeFile\"))|&\n                storeType = \"$TYPE\"|" app/build.gradle.kts
           fi
@@ -125,13 +200,23 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :app:bundleRelease --no-daemon --console=plain
 
-      - name: Verify signing certificate fingerprint
+      - name: Verify AAB fingerprint equals the Play-expected one
         working-directory: native
+        env:
+          TARGET_SHA1: "61:DC:39:24:93:02:23:AF:D0:28:BF:7C:89:C6:66:CD:65:2F:0F:C6"
         run: |
           AAB=app/build/outputs/bundle/release/app-release.aab
           test -s "$AAB"
           keytool -printcert -jarfile "$AAB" > /tmp/fingerprint.txt
           cat /tmp/fingerprint.txt
+          AAB_SHA1=$(grep -m1 'SHA1:' /tmp/fingerprint.txt | sed 's/.*SHA1:[[:space:]]*//')
+          echo "AAB signer SHA1: $AAB_SHA1"
+          echo "Play-expected  : $TARGET_SHA1"
+          if [ "$AAB_SHA1" != "$TARGET_SHA1" ]; then
+            echo "::error::Built AAB is NOT signed with the Play-expected key. Refusing to publish."
+            exit 1
+          fi
+          echo "Fingerprint match confirmed."
           sha256sum "$AAB" | tee /tmp/aab-sha256.txt
 
       - name: Upload AAB artifact
